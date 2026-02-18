@@ -2,15 +2,18 @@
 
 import { useState, useMemo, useEffect } from 'react';
 import { LayoutGrid, Table as TableIcon, Sparkles, Upload } from 'lucide-react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { db } from '@/lib/db';
 import { ClinicLead, FilterState, ViewMode, LeadStatus } from '@/lib/types';
 import { generateClinicId, hasWebsite, hasPhone } from '@/lib/utils';
-import { getLeadStatus, setLeadStatus } from '@/lib/storage';
+import { getLeadStatus } from '@/lib/storage'; // Keep for migration if needed
 import LeadTable from '@/components/LeadTable';
 import LeadCards from '@/components/LeadCards';
 import FilterPanel from '@/components/FilterPanel';
 import SmartFilters from '@/components/SmartFilters';
 import ExportButtons from '@/components/ExportButtons';
 import ImportDataModal from '@/components/ImportDataModal';
+import ClearDataButton from '@/components/ClearDataButton';
 
 // Import default data
 import defaultClinicsData from '@/data/clinics.json';
@@ -19,6 +22,7 @@ export default function Home() {
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [activeSmartFilter, setActiveSmartFilter] = useState<string | null>(null);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [isInitializing, setIsInitializing] = useState(true);
   const [filters, setFilters] = useState<FilterState>({
     hasWebsite: 'all',
     hasPhone: 'all',
@@ -28,47 +32,77 @@ export default function Home() {
     searchText: '',
   });
 
-  // Store imported or default data
-  const [rawClinicsData, setRawClinicsData] = useState<any[]>(defaultClinicsData);
+  // Fetch data from Dexie
+  const allClinics = useLiveQuery(() => db.clinics.toArray()) || [];
 
-  // Add IDs and status to clinics
-  const [clinicsWithStatus, setClinicsWithStatus] = useState<ClinicLead[]>([]);
-
-  // Enrich clinic data with IDs and status
-  const enrichClinicsData = (data: any[]) => {
-    return data.map((clinic) => {
-      const id = generateClinicId(clinic as ClinicLead);
-      const status = getLeadStatus(id);
-      return {
-        ...clinic,
-        id,
-        status,
-      } as ClinicLead;
-    });
-  };
-
+  // Initialize DB with default data if empty
   useEffect(() => {
-    const enrichedClinics = enrichClinicsData(rawClinicsData);
-    setClinicsWithStatus(enrichedClinics);
-  }, [rawClinicsData]);
+    const initDB = async () => {
+      try {
+        const count = await db.clinics.count();
+        if (count === 0 && defaultClinicsData.length > 0) {
+          console.log('Initializing database with default data...');
+          // Transform and add IDs/Status
+          const formatted = defaultClinicsData.map((c: any) => {
+            const tempId = generateClinicId(c);
+            // Try to recover status from localStorage if it exists (migration)
+            const savedStatus = getLeadStatus(tempId);
+            return {
+              ...c,
+              id: tempId,
+              status: savedStatus || 'new',
+            } as ClinicLead;
+          });
+          await db.clinics.bulkAdd(formatted);
+        }
+      } catch (err) {
+        console.error('Failed to initialize database:', err);
+      } finally {
+        setIsInitializing(false);
+      }
+    };
+
+    initDB();
+  }, []);
 
   // Handle data import
-  const handleImportData = (newData: ClinicLead[]) => {
-    setRawClinicsData(newData);
+  const handleImportData = async (newData: ClinicLead[]) => {
+    try {
+      const formatted = newData.map((c) => ({
+        ...c,
+        id: c.id || generateClinicId(c),
+        status: c.status || 'new',
+      }));
+      // Use bulkPut to update existing records or add new ones
+      await db.clinics.bulkPut(formatted);
+      // Close modal is handled by the modal component calling this
+    } catch (err) {
+      console.error('Failed to import data:', err);
+      alert('Failed to save data. Please try again.');
+    }
   };
 
-  // Get unique neighborhoods and categories
+  // Get unique neighborhoods and categories from DB data
   const neighborhoods = useMemo(() => {
-    return Array.from(new Set(rawClinicsData.map((c: any) => c.neighborhood).filter(Boolean))).sort();
-  }, [rawClinicsData]);
+    return Array.from(new Set(allClinics.map((c) => c.neighborhood).filter(Boolean))).sort();
+  }, [allClinics]);
 
   const categories = useMemo(() => {
-    return Array.from(new Set(rawClinicsData.map((c: any) => c.categoryName).filter(Boolean))).sort();
-  }, [rawClinicsData]);
+    return Array.from(new Set(allClinics.map((c) => c.categoryName).filter(Boolean))).sort();
+  }, [allClinics]);
 
   // Filter logic
   const filteredClinics = useMemo(() => {
-    return clinicsWithStatus.filter((clinic) => {
+    return allClinics.filter((clinic) => {
+      // Smart Filter logic (if active)
+      if (activeSmartFilter) {
+        // This logic is typically handled by setting filters, but if it was separate:
+        // For now, adhere to existing filter state which is updated by SmartFilters component
+        // Actually, SmartFilters component updates `filters`. 
+        // Wait, the previous implementation had logic inside SmartFilters to update `filters`.
+        // Let's assume SmartFilters updates `filters` state directly via `onFilterChange`.
+      }
+
       // Website filter
       if (filters.hasWebsite === 'yes' && !hasWebsite(clinic)) return false;
       if (filters.hasWebsite === 'no' && hasWebsite(clinic)) return false;
@@ -100,42 +134,53 @@ export default function Home() {
 
       return true;
     });
-  }, [clinicsWithStatus, filters]);
+  }, [allClinics, filters, activeSmartFilter]);
 
   const handleFilterChange = (newFilters: Partial<FilterState>) => {
     setFilters((prev) => ({ ...prev, ...newFilters }));
   };
 
-  const handleStatusChange = (clinicId: string, status: LeadStatus) => {
-    setLeadStatus(clinicId, status);
-    setClinicsWithStatus((prev) =>
-      prev.map((clinic) =>
-        clinic.id === clinicId ? { ...clinic, status } : clinic
-      )
-    );
+  const handleStatusChange = async (clinicId: string, status: LeadStatus) => {
+    try {
+      await db.transaction('rw', db.clinics, async () => {
+        // We update the DB directly
+        await db.clinics.update(clinicId, { status });
+      });
+      // No need to set local state, useLiveQuery will update automatically
+    } catch (err) {
+      console.error('Failed to update status:', err);
+    }
   };
 
   // Stats
   const stats = useMemo(() => {
     return {
-      total: clinicsWithStatus.length,
-      noWebsite: clinicsWithStatus.filter((c) => !hasWebsite(c)).length,
-      phoneNoWebsite: clinicsWithStatus.filter(
+      total: allClinics.length,
+      noWebsite: allClinics.filter((c) => !hasWebsite(c)).length,
+      phoneNoWebsite: allClinics.filter(
         (c) => hasPhone(c) && !hasWebsite(c)
       ).length,
-      unclaimed: clinicsWithStatus.filter((c) => !c.claimThisBusiness).length,
-      highPriority: clinicsWithStatus.filter(
+      unclaimed: allClinics.filter((c) => !c.claimThisBusiness).length,
+      highPriority: allClinics.filter(
         (c) => !hasWebsite(c) && hasPhone(c)
       ).length,
     };
-  }, [clinicsWithStatus]);
+  }, [allClinics]);
+
+  if (isInitializing && allClinics.length === 0) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900">
+        <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600"></div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50 to-indigo-50 dark:from-slate-900 dark:via-slate-800 dark:to-slate-900">
       <div className="container mx-auto px-4 py-8 max-w-7xl">
         {/* Header */}
         <div className="mb-8 animate-fade-in">
-          <div className="flex items-center justify-between mb-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4">
             <div>
               <div className="flex items-center gap-3 mb-2">
                 <Sparkles className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
@@ -147,7 +192,7 @@ export default function Home() {
                 Cosmetic Clinics in Kochi - Smart Lead Management System
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={() => setIsImportModalOpen(true)}
                 className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium shadow-md transition-colors"
@@ -156,6 +201,7 @@ export default function Home() {
                 Import Data
               </button>
               <ExportButtons data={filteredClinics} />
+              <ClearDataButton />
             </div>
           </div>
 
@@ -259,7 +305,7 @@ export default function Home() {
               No leads found
             </h3>
             <p className="text-slate-500 dark:text-slate-400">
-              Try adjusting your filters to see more results
+              Try adjusting your filters or import new data
             </p>
           </div>
         )}
@@ -274,4 +320,3 @@ export default function Home() {
     </div>
   );
 }
-
