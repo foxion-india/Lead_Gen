@@ -5,6 +5,10 @@ export default function ClearDataButton() {
     const handleClear = async () => {
         if (confirm('Are you sure you want to clear all data? This action cannot be undone.')) {
             await db.clinics.clear();
+            // Set a flag so we don't auto-load default data on next load
+            if (typeof window !== 'undefined') {
+                localStorage.setItem('isDataCleared', 'true');
+            }
             window.location.reload();
         }
     };

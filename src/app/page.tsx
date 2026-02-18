@@ -40,7 +40,10 @@ export default function Home() {
     const initDB = async () => {
       try {
         const count = await db.clinics.count();
-        if (count === 0 && defaultClinicsData.length > 0) {
+        const isDataCleared = typeof window !== 'undefined' ? localStorage.getItem('isDataCleared') === 'true' : false;
+
+        // Only load default data if DB is empty AND user hasn't explicitly cleared it
+        if (count === 0 && defaultClinicsData.length > 0 && !isDataCleared) {
           console.log('Initializing database with default data...');
           // Transform and add IDs/Status
           const formatted = defaultClinicsData.map((c: any) => {
@@ -75,6 +78,12 @@ export default function Home() {
       }));
       // Use bulkPut to update existing records or add new ones
       await db.clinics.bulkPut(formatted);
+
+      // Remove "cleared" flag since user just imported data
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('isDataCleared');
+      }
+
       // Close modal is handled by the modal component calling this
     } catch (err) {
       console.error('Failed to import data:', err);
